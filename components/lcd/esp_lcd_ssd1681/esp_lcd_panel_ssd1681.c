@@ -3,668 +3,1077 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+
+#include <stdlib.h>
 #include <string.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "sdkconfig.h"
-#if CONFIG_LCD_ENABLE_DEBUG_LOG
-// The local log level must be defined before including esp_log.h
-// Set the maximum log level for this source file
-#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
-#endif
-#include "esp_log.h"
-#include "esp_check.h"
-#include "esp_memory_utils.h"
-#include "esp_attr.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
-#include "esp_lcd_panel_ssd1681.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_lcd_panel_interface.h"
 #include "esp_lcd_panel_io.h"
-#include "esp_lcd_panel_vendor.h"
+#include "esp_lcd_panel_ssd1681.h"
 #include "esp_lcd_ssd1681_commands.h"
 
-#define SSD1681_LUT_SIZE                   159
-#define SSD1681_EPD_1IN54_V2_WIDTH         200
-#define SSD1681_EPD_1IN54_V2_HEIGHT        200
+#define SSD1681_WIDTH      200
+#define SSD1681_HEIGHT     200
+#define SSD1681_FRAME_BYTES  (SSD1681_WIDTH * SSD1681_HEIGHT / 8)
+#define SSD1681_ROW_BYTES   (SSD1681_WIDTH / 8)
 
+#define SSD1681_RESET_BUSY_TIMEOUT_MS   2000  /* BUSY stays asserted ~10 ms after a reset */
+#define SSD1681_POWER_DOWN_TIMEOUT_MS    200
 
-static const char *TAG = "lcd_panel.epaper";
+/* Default DC-balance budget when partial_refresh_limit is left at 0: after
+ * this many consecutive partial refreshes the driver inserts a full one. */
+#define SSD1681_DEFAULT_PARTIAL_BUDGET   10  /* value behind ESP_LCD_SSD1681_PARTIAL_LIMIT_DEFAULT */
 
-typedef struct {
-    esp_lcd_epaper_panel_cb_t callback_ptr;
-    void *args;
-} epaper_panel_callback_t;
+static const char *TAG = "ssd1681";
+
+/* Display update sequences (command 0x22), composed as bit fields. The
+ * values are the datasheet's official ones and are verified against it in
+ * esp_lcd_new_panel_ssd1681(). */
+/* 0xF7: FULL with the OTP Mode-1 waveform (temperature compensated). */
+static const ssd1681_update_ctrl2_reg_t SEQ_DISPLAY_MODE_1 = {
+    .enable_clock = 1, .enable_analog = 1, .load_temperature = 1,
+    .load_lut = 1, .display = 1, .disable_analog = 1, .disable_clock = 1,
+};
+/* 0xC7: FULL with the custom Mode-1 LUT already in the waveform registers. */
+static const ssd1681_update_ctrl2_reg_t SEQ_DISPLAY_MODE_1_CUSTOM = {
+    .enable_clock = 1, .enable_analog = 1,
+    .display = 1, .disable_analog = 1, .disable_clock = 1,
+};
+/* 0xFC: PARTIAL with the OTP Mode-2 waveform; the charge pump stays on
+ * afterwards, the driver powers it down with SEQ_POWER_OFF when BUSY goes
+ * idle. */
+static const ssd1681_update_ctrl2_reg_t SEQ_DISPLAY_MODE_2_OTP = {
+    .enable_clock = 1, .enable_analog = 1, .load_temperature = 1,
+    .load_lut = 1, .mode2 = 1, .display = 1,
+};
+/* 0xCF: PARTIAL with the custom Mode-2 LUT already in the waveform
+ * registers. */
+static const ssd1681_update_ctrl2_reg_t SEQ_DISPLAY_MODE_2_CUSTOM = {
+    .enable_clock = 1, .enable_analog = 1, .mode2 = 1, .display = 1,
+    .disable_analog = 1, .disable_clock = 1,
+};
+/* 0x83: power the charge pump down between updates. */
+static const ssd1681_update_ctrl2_reg_t SEQ_POWER_OFF = {
+    .enable_clock = 1, .disable_analog = 1, .disable_clock = 1,
+};
 
 typedef struct {
     esp_lcd_panel_t base;
     esp_lcd_panel_io_handle_t io;
-    // --- Normal configurations
-    // Configurations from panel_dev_config
     int reset_gpio_num;
-    bool reset_level;
-    // Configurations from epaper_ssd1681_conf
+    bool reset_active_high;
     int busy_gpio_num;
-    bool full_refresh;
-    // Configurations from interface functions
-    int gap_x;
-    int gap_y;
-    // Configurations from e-Paper specific public functions
-    epaper_panel_callback_t epaper_refresh_done_isr_callback;
-    esp_lcd_ssd1681_bitmap_color_t bitmap_color;
-    // --- Associated configurations
-    // SHOULD NOT modify directly
-    // in order to avoid going into undefined state
-    bool _non_copy_mode;
-    bool _mirror_y;
-    bool _swap_xy;
-    // --- Other private fields
-    bool _mirror_x;
-    uint8_t *_framebuffer;
-    bool _invert_color;
-} epaper_panel_t;
+    /* BUSY polarity (SSD1681 modules ship with either BO strap): false =
+     * active-high (idle low), true = active-low (idle high). Every level
+     * test, the ISR edge and the idle pull derive from this flag. */
+    bool busy_low_active;
+    esp_lcd_ssd1681_panel_type_t type;
+    uint8_t partial_refresh_limit;
+    uint8_t partial_refresh_count;
+    /* The image on the glass is bistable and survives reset/power loss, but
+     * the controller RAM does not. While set, the glass content is unknown
+     * to the controller, so only a FULL refresh may run: display mode 2 would
+     * compare the new frame against a wrong reference and leave stale pixels. */
+    bool needs_full;
+    /* 0x21 (RAM content inverse option) changes how the RAM bits are
+     * interpreted during a display update. Its effect on the Display Mode 2
+     * old/new comparison is not specified, so toggling it marks the glass
+     * state unknown and forces the next refresh to be FULL. */
+    bool inverted;
+    /* Sticky choice made by esp_lcd_ssd1681_set_temperature(): feed the
+     * "load temperature" step from the host register 0x1A (0x18 = 0x48)
+     * instead of the built-in sensor. Every reset returns 0x18 to POR, so
+     * reset()/init() replay the selection together with the cached value. */
+    bool host_temperature;
+    int16_t host_temperature_c;
+    /* 0xFC (PARTIAL with the OTP waveform) leaves the charge pump on; the driver
+     * powers it down from esp_lcd_ssd1681_wait_busy() once BUSY goes idle. */
+    bool analog_on;
+    const uint8_t *partial_lut;   /* NULL = OTP Mode-2 waveform via 0xFC */
+    const uint8_t *full_lut;      /* NULL = OTP Mode-1 waveform via 0xF7 */
 
-// --- Utility functions
-static inline uint8_t byte_reverse(uint8_t data);
-static esp_err_t process_bitmap(esp_lcd_panel_t *panel, int len_x, int len_y, int buffer_size, const void *color_data);
-static esp_err_t panel_epaper_wait_busy(esp_lcd_panel_t *panel);
-// --- Callback functions & ISRs
-static void epaper_driver_gpio_isr_handler(void *arg);
-// --- IO wrapper functions, simply send command/param/buffer
-static esp_err_t epaper_set_lut(esp_lcd_panel_io_handle_t io, const uint8_t *lut);
-static esp_err_t epaper_set_cursor(esp_lcd_panel_io_handle_t io, uint32_t cur_x, uint32_t cur_y);
-static esp_err_t epaper_set_area(esp_lcd_panel_io_handle_t io, uint32_t start_x, uint32_t start_y, uint32_t end_x,
-                                 uint32_t end_y);
-static esp_err_t panel_epaper_set_vram(esp_lcd_panel_io_handle_t io, uint8_t *bw_bitmap, uint8_t *red_bitmap,
-                                       size_t size);
-// --- SSD1681 specific functions, exported to user in public header file
-// extern esp_err_t esp_lcd_new_panel_ssd1681(const esp_lcd_panel_io_handle_t io, const esp_lcd_panel_dev_config_t *panel_dev_config,
-//                                            esp_lcd_panel_handle_t *ret_panel);
-// extern esp_err_t epaper_panel_register_event_callbacks(esp_lcd_panel_t *panel, epaper_panel_callbacks_t* cbs, void* user_ctx);
-// extern esp_err_t epaper_panel_refresh_screen(esp_lcd_panel_t *panel);
-// extern esp_err_t epaper_panel_set_bitmap_color(esp_lcd_panel_t* panel, esp_lcd_ssd1681_bitmap_color_t color);
-// extern esp_err_t epaper_panel_set_custom_lut(esp_lcd_panel_t *panel, uint8_t *lut, size_t size);
-// --- Used to implement esp_lcd_panel_interface
-static esp_err_t epaper_panel_del(esp_lcd_panel_t *panel);
-static esp_err_t epaper_panel_reset(esp_lcd_panel_t *panel);
-static esp_err_t epaper_panel_init(esp_lcd_panel_t *panel);
-static esp_err_t epaper_panel_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int x_end, int y_end,
-        const void *color_data);
-static esp_err_t epaper_panel_invert_color(esp_lcd_panel_t *panel, bool invert_color_data);
-static esp_err_t epaper_panel_mirror(esp_lcd_panel_t *panel, bool mirror_x, bool mirror_y);
-static esp_err_t epaper_panel_swap_xy(esp_lcd_panel_t *panel, bool swap_axes);
-static esp_err_t epaper_panel_set_gap(esp_lcd_panel_t *panel, int x_gap, int y_gap);
-static esp_err_t epaper_panel_disp_on_off(esp_lcd_panel_t *panel, bool on_off);
+    /* Target RAM plane of draw_bitmap(), selected with
+     * esp_lcd_ssd1681_set_bitmap_plane(). REF (MONO) bypasses the shadows
+     * entirely: the caller's buffer is written straight to RAM 0x26. */
+    esp_lcd_ssd1681_bitmap_plane_t bitmap_plane;
+    /* esp_lcd_panel_mirror(mirror_y) state: reverses the gate scan (0x01
+     * bit TB) so plane row 0 displays at the bottom. X mirroring and axis
+     * swap are impossible in hardware: the 8 pixels of a RAM byte are a
+     * fixed horizontal group. */
+    bool mirror_y;
+    /* Display Mode 2 "RAM Ping-Pong" (register 0x37, F[6]): the controller
+     * maintains the PARTIAL reference plane (RAM 0x26) itself after every mode-2
+     * refresh, so only RAM 0x24 is uploaded. ref_valid tracks whether RAM
+     * 0x26 is known to hold the frame currently on the glass; mode-1 (FULL)
+     * displays do not update it ("not supported for Display Mode 1"), so
+     * draw_bitmap() re-synchronizes it from the pre-merge shadow before the
+     * next PARTIAL. */
+    bool ping_pong;
+    bool ref_valid;
 
+    /* Native plane shadows. BW always maps to RAM 0x24.
+     * TRICOLOR: second_ram is the RED plane shadow, written to RAM 0x26.
+     * MONO: RAM 0x26 is the PARTIAL reference, maintained by the controller
+     * (RAM Ping-Pong) and by the driver's auto re-sync; the MONO REF hatch
+     * keeps no shadow at all (direct pass-through write). */
+    uint8_t *bw_ram;
+    uint8_t *second_ram;
 
-static void epaper_driver_gpio_isr_handler(void *arg)
+    esp_lcd_ssd1681_refresh_done_cb_t refresh_done_cb;
+    /* Mode actually started by the last notified sequence; embedded in the
+     * panel struct so the ISR has valid event data without allocating.
+     * Single writer (task, under lock, before the ISR can fire). */
+    esp_lcd_ssd1681_refresh_info_t last_refresh;
+    void *refresh_done_ctx;
+    volatile bool busy;
+    bool sleeping;
+    SemaphoreHandle_t lock;    /* serializes the public API across tasks */
+} ssd1681_panel_t;
+
+static esp_err_t panel_ssd1681_del(esp_lcd_panel_t *panel);
+static esp_err_t panel_ssd1681_reset(esp_lcd_panel_t *panel);
+static esp_err_t panel_ssd1681_init(esp_lcd_panel_t *panel);
+static esp_err_t panel_ssd1681_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start,
+                                           int x_end, int y_end, const void *color_data);
+static esp_err_t panel_ssd1681_invert_color(esp_lcd_panel_t *panel, bool invert);
+static esp_err_t panel_ssd1681_mirror(esp_lcd_panel_t *panel, bool mirror_x, bool mirror_y);
+static esp_err_t panel_ssd1681_swap_xy(esp_lcd_panel_t *panel, bool swap_axes);
+static esp_err_t panel_ssd1681_set_gap(esp_lcd_panel_t *panel, int x_gap, int y_gap);
+static esp_err_t panel_ssd1681_disp_on_off(esp_lcd_panel_t *panel, bool on_off);
+
+static void busy_isr(void *arg);
+static esp_err_t ssd1681_write_lut(ssd1681_panel_t *panel, const uint8_t *lut);
+static esp_err_t ssd1681_write_temperature(ssd1681_panel_t *panel, int16_t celsius);
+static esp_err_t ssd1681_apply_temperature_source(ssd1681_panel_t *panel);
+static esp_err_t ssd1681_poll_busy(ssd1681_panel_t *panel, uint32_t timeout_ms);
+static esp_err_t ssd1681_power_down(ssd1681_panel_t *panel);
+static esp_err_t ssd1681_start_sequence(ssd1681_panel_t *panel, const ssd1681_update_ctrl2_reg_t *seq, bool notify);
+static esp_err_t ssd1681_set_border(ssd1681_panel_t *panel, bool partial);
+static esp_err_t ssd1681_set_window(ssd1681_panel_t *panel, int x_start, int y_start, int x_end, int y_end);
+static esp_err_t ssd1681_write_driver_output(ssd1681_panel_t *panel);
+static esp_err_t ssd1681_write_plane(ssd1681_panel_t *panel, uint8_t cmd, const uint8_t *data, size_t len);
+
+/* SSD1681 data-entry mode 0x03 (AM=0): X updates first. Each byte is 8
+ * horizontal pixels of one row, MSB = leftmost pixel. This matches LVGL I1. */
+static inline uint8_t *native_addr(uint8_t *buf, int x, int y)
 {
-    epaper_panel_t *epaper_panel = arg;
-    // --- Disable ISR handling
-    gpio_intr_disable(epaper_panel->busy_gpio_num);
-
-    // --- Call user callback func
-    if (epaper_panel->epaper_refresh_done_isr_callback.callback_ptr) {
-        (epaper_panel->epaper_refresh_done_isr_callback.callback_ptr)(&(epaper_panel->base), NULL,
-                epaper_panel->epaper_refresh_done_isr_callback.args);
-    }
+    return &buf[y * SSD1681_ROW_BYTES + (x >> 3)];
 }
 
-esp_err_t epaper_panel_register_event_callbacks(esp_lcd_panel_t *panel, epaper_panel_callbacks_t *cbs, void *user_ctx)
+static inline void native_set(uint8_t *buf, int x, int y, bool value)
 {
-    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "panel handler is NULL");
-    ESP_RETURN_ON_FALSE(cbs, ESP_ERR_INVALID_ARG, TAG, "cbs is NULL");
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    (epaper_panel->epaper_refresh_done_isr_callback).callback_ptr = cbs->on_epaper_refresh_done;
-    (epaper_panel->epaper_refresh_done_isr_callback).args = user_ctx;
-    return ESP_OK;
-}
-
-esp_err_t epaper_panel_set_custom_lut(esp_lcd_panel_t *panel, uint8_t *lut, size_t size)
-{
-    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "panel handler is NULL");
-    ESP_RETURN_ON_FALSE(lut, ESP_ERR_INVALID_ARG, TAG, "lut is NULL");
-    ESP_RETURN_ON_FALSE(size == SSD1681_LUT_SIZE, ESP_ERR_INVALID_ARG, TAG, "Invalid lut size");
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    epaper_set_lut(epaper_panel->io, lut);
-    return ESP_OK;
-}
-
-static esp_err_t epaper_set_lut(esp_lcd_panel_io_handle_t io, const uint8_t *lut)
-{
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_LUT_REG, lut, 153), TAG,
-                        "SSD1681_CMD_OUTPUT_CTRL err");
-
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_DISP_UPDATE_CTRL, (uint8_t[]) {
-        lut[153]
-    }, 1), TAG, "SSD1681_CMD_SET_END_OPTION err");
-
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_GATE_DRIVING_VOLTAGE, (uint8_t[]) {
-        lut[154]
-    }, 1), TAG, "SSD1681_CMD_SET_END_OPTION err");
-
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_SRC_DRIVING_VOLTAGE, (uint8_t[]) {
-        lut[155], lut[156], lut[157]
-    }, 3), TAG, "SSD1681_CMD_SET_SRC_DRIVING_VOLTAGE err");
-
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_VCOM_REG, (uint8_t[]) {
-        lut[158]
-    }, 1), TAG, "SSD1681_CMD_SET_VCOM_REG err");
-
-    return ESP_OK;
-}
-
-static esp_err_t epaper_set_cursor(esp_lcd_panel_io_handle_t io, uint32_t cur_x, uint32_t cur_y)
-{
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_INIT_X_ADDR_COUNTER, (uint8_t[]) {
-        (uint8_t)((cur_x >> 3) & 0xff)
-    }, 1), TAG, "SSD1681_CMD_SET_INIT_X_ADDR_COUNTER err");
-
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_INIT_Y_ADDR_COUNTER, (uint8_t[]) {
-        (uint8_t)(cur_y & 0xff),        // cur_y[7:0]
-        (uint8_t)((cur_y >> 8) & 0xff)  // cur_y[8]
-    }, 2), TAG, "SSD1681_CMD_SET_INIT_Y_ADDR_COUNTER err");
-
-    return ESP_OK;
-}
-
-static esp_err_t epaper_set_area(esp_lcd_panel_io_handle_t io, uint32_t start_x, uint32_t start_y, uint32_t end_x,
-                                 uint32_t end_y)
-{
-    // --- Set RAMX Start/End Position
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_RAMX_START_END_POS, (uint8_t[]) {
-        (start_x >> 3) & 0xff,  // start_x
-        (end_x >> 3) & 0xff     // end_x
-    }, 2), TAG, "SSD1681_CMD_SET_RAMX_START_END_POS err");
-
-    // --- Set RAMY Start/End Position
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_RAMY_START_END_POS, (uint8_t[]) {
-        (start_y) & 0xff,          // start_y[7:0]
-        (start_y >> 8) & 0xff,     // start_y[8]
-        end_y & 0xff,              // end_y[7:0]
-        (end_y >> 8) & 0xff        // end_y[8]
-    }, 4), TAG, "SSD1681_CMD_SET_RAMX_START_END_POS err");
-
-    return ESP_OK;
-}
-
-static esp_err_t panel_epaper_wait_busy(esp_lcd_panel_t *panel)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    while (gpio_get_level(epaper_panel->busy_gpio_num)) {
-        vTaskDelay(pdMS_TO_TICKS(15));
-    }
-    return ESP_OK;
-}
-
-esp_err_t panel_epaper_set_vram(esp_lcd_panel_io_handle_t io, uint8_t *bw_bitmap, uint8_t *red_bitmap, size_t size)
-{
-    // Note: the screen region to be used to draw bitmap had been defined
-    // The region of BLACK VRAM and RED VRAM are set by the same series of command, the two bitmaps will be drawn at
-    // the same region, so the two bitmaps can share a same size.
-    // --- Validate and Transfer data
-    if (bw_bitmap && (size > 0)) {
-        // tx WHITE/BLACK bitmap
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_color(io, SSD1681_CMD_WRITE_BLACK_VRAM, bw_bitmap, size), TAG,
-                            "data bw_bitmap err");
-    }
-    if (red_bitmap && (size > 0)) {
-        // tx RED bitmap
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_color(io, SSD1681_CMD_WRITE_RED_VRAM, red_bitmap, size), TAG,
-                            "data red_bitmap err");
-    }
-    return ESP_OK;
-}
-
-esp_err_t epaper_panel_refresh_screen(esp_lcd_panel_t *panel)
-{
-    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "panel handler is NULL");
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    // --- Set color invert
-    uint8_t duc_flag = 0x00;
-    if (!(epaper_panel->_invert_color)) {
-        duc_flag |= SSD1681_PARAM_COLOR_BW_INVERSE_BIT;
-        duc_flag &= (~SSD1681_PARAM_COLOR_RW_INVERSE_BIT);
+    uint8_t *p = native_addr(buf, x, y);
+    const uint8_t mask = (uint8_t)(1u << (7 - (x & 7)));
+    if (value) {
+        *p |= mask;
     } else {
-        duc_flag &= (~SSD1681_PARAM_COLOR_BW_INVERSE_BIT);
-        duc_flag |= SSD1681_PARAM_COLOR_RW_INVERSE_BIT;
+        *p &= (uint8_t)~mask;
     }
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_DISP_UPDATE_CTRL, (uint8_t[]) {
-        duc_flag  // Color invert flag
-    }, 1), TAG, "SSD1681_CMD_DISP_UPDATE_CTRL err");
-    // --- Enable refresh done handler isr
-    gpio_intr_enable(epaper_panel->busy_gpio_num);
-    // --- Send refresh command
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_SET_DISP_UPDATE_CTRL, (uint8_t[]) {
-        SSD1681_PARAM_DISP_WITH_MODE_2
-    }, 1), TAG, "SSD1681_CMD_SET_DISP_UPDATE_CTRL err");
+}
 
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_ACTIVE_DISP_UPDATE_SEQ, NULL, 0), TAG,
-                        "SSD1681_CMD_ACTIVE_DISP_UPDATE_SEQ err");
+static void IRAM_ATTR busy_isr(void *arg)
+{
+    ssd1681_panel_t *panel = (ssd1681_panel_t *)arg;
+    gpio_intr_disable(panel->busy_gpio_num);
+    panel->busy = false;
+    if (panel->refresh_done_cb) {
+        if (panel->refresh_done_cb(&panel->base, &panel->last_refresh, panel->refresh_done_ctx)) {
+            portYIELD_FROM_ISR();
+        }
+    }
+}
 
+esp_err_t esp_lcd_ssd1681_register_event_callbacks(esp_lcd_panel_handle_t panel,
+                                                   esp_lcd_ssd1681_event_callbacks_t *cbs, void *user_ctx)
+{
+    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid panel");
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    /* NULL cbs = unregister everything, per the header contract. */
+    p->refresh_done_cb = cbs ? cbs->on_refresh_done : NULL;
+    p->refresh_done_ctx = cbs ? user_ctx : NULL;
+    xSemaphoreGiveRecursive(p->lock);
     return ESP_OK;
 }
 
-esp_err_t
-esp_lcd_new_panel_ssd1681(const esp_lcd_panel_io_handle_t io, const esp_lcd_panel_dev_config_t *const panel_dev_config,
-                          esp_lcd_panel_handle_t *const ret_panel)
+/* Submit a display-update sequence. The BUSY interrupt (and therefore the
+ * refresh-done callback) is armed only for actual display updates. The 0x83
+ * charge-pump power-down also drives BUSY, but it is not a refresh and must
+ * not report completion a second time. Enabling the interrupt only here also
+ * keeps it from firing for unrelated SPI traffic. */
+static esp_err_t ssd1681_start_sequence(ssd1681_panel_t *panel,
+                                        const ssd1681_update_ctrl2_reg_t *seq, bool notify)
 {
-#if CONFIG_LCD_ENABLE_DEBUG_LOG
-    esp_log_level_set(TAG, ESP_LOG_DEBUG);
-#endif
-    ESP_RETURN_ON_FALSE(io && panel_dev_config && ret_panel, ESP_ERR_INVALID_ARG, TAG, "1 or more args is NULL");
-    esp_lcd_ssd1681_config_t *epaper_ssd1681_conf = panel_dev_config->vendor_config;
+    if (notify && panel->busy_gpio_num >= 0) {
+        panel->busy = true;
+        gpio_intr_enable(panel->busy_gpio_num);
+    }
+    esp_err_t err = esp_lcd_panel_io_tx_param(panel->io, SSD1681_CMD_DISP_UPDATE_CTRL2, &seq->val, 1);
+    if (err == ESP_OK) {
+        err = esp_lcd_panel_io_tx_param(panel->io, SSD1681_CMD_MASTER_ACTIVATE, NULL, 0);
+    }
+    if (err != ESP_OK) {
+        panel->busy = false;
+        if (notify && panel->busy_gpio_num >= 0) {
+            gpio_intr_disable(panel->busy_gpio_num);
+        }
+    }
+    return err;
+}
+
+static esp_err_t ssd1681_write_lut(ssd1681_panel_t *panel, const uint8_t *lut)
+{
+    esp_lcd_panel_io_handle_t io = panel->io;
+    /* The waveform-settings prefix (VS/TP/SR/RP/FR/XON) goes to command
+     * 0x32 in one burst; the analog tail belongs to four separate commands.
+     * Sending all 159 bytes to 0x32 would silently truncate the analog
+     * settings (the bug this split encodes). */
+    ESP_STATIC_ASSERT(SSD1681_LUT_REG_BYTES + SSD1681_LUT_ANALOG_BYTES == SSD1681_LUT_SIZE,
+                      "waveform sections must sum to SSD1681_LUT_SIZE");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_LUT_REG, lut, SSD1681_LUT_REG_BYTES),
+                        TAG, "write waveform");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_END_OPTION,
+                        &lut[SSD1681_LUT_REG_BYTES], 1), TAG, "write EOPT");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_GATE_VOLTAGE,
+                        &lut[SSD1681_LUT_REG_BYTES + 1], 1), TAG, "write VGH");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_SRC_VOLTAGE,
+                        &lut[SSD1681_LUT_REG_BYTES + 2], 3), TAG, "write VSH");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_VCOM,
+                        &lut[SSD1681_LUT_REG_BYTES + 5], 1), TAG, "write VCOM");
+    return ESP_OK;
+}
+
+static esp_err_t ssd1681_set_border(ssd1681_panel_t *panel, bool partial)
+{
+    /* The border (VBD ring around the active area) pulses with the waveform
+     * when it follows the LUT. During a one-phase partial refresh that would
+     * show as a border blink, so the vendor partial sequence lets VBD follow
+     * VCOM instead. */
+    uint8_t level = partial ? SSD1681_PARAM_BORDER_FOLLOW_VCOM : SSD1681_PARAM_BORDER_FOLLOW_LUT;
+    return esp_lcd_panel_io_tx_param(panel->io, SSD1681_CMD_SET_BORDER_WAVEFORM, &level, 1);
+}
+
+/* Arm the Display Mode 2 "RAM Ping-Pong" (register 0x37, F[6]): with it the
+ * controller keeps the displayed frame as the next PARTIAL reference, so only
+ * RAM 0x24 is ever uploaded. Every (soft or hard) reset clears the register
+ * back to POR, so both reset() and init() re-arm it. The remaining bytes
+ * A..J stay at their POR values, matching the vendor partial-refresh path. */
+static esp_err_t ssd1681_enable_ping_pong(ssd1681_panel_t *panel)
+{
+    return esp_lcd_panel_io_tx_param(panel->io, SSD1681_CMD_WRITE_DISPLAY_OPTION,
+    (uint8_t[]) {
+        0x00, 0x00, 0x00, 0x00, 0x00,
+              SSD1681_PARAM_PINGPONG_ENABLE,
+              0x00, 0x00, 0x00, 0x00
+    }, 10);
+}
+
+/* One single point of truth for the BUSY level, derived from the configured
+ * polarity (SSD1681 modules exist with either BO strap). */
+static inline bool busy_is_active(const ssd1681_panel_t *panel)
+{
+    return gpio_get_level(panel->busy_gpio_num) == (panel->busy_low_active ? 0 : 1);
+}
+
+static esp_err_t ssd1681_poll_busy(ssd1681_panel_t *panel, uint32_t timeout_ms)
+{
+    /* SSD1681 asserts BUSY while working. Poll the pin like the vendor
+     * code: relying only on the ISR misses the edge if BUSY never went
+     * active, and the wrong idle pull on an open-drain line can keep the
+     * flag stuck. */
+    TickType_t start = xTaskGetTickCount();
+    vTaskDelay(pdMS_TO_TICKS(1));
+    while (panel->busy_gpio_num >= 0 && busy_is_active(panel)) {
+        if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(timeout_ms)) {
+            ESP_LOGE(TAG, "busy wait timed out");
+            panel->busy = false;
+            if (panel->busy_gpio_num >= 0) {
+                gpio_intr_disable(panel->busy_gpio_num);
+            }
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    panel->busy = false;
+    return ESP_OK;
+}
+
+/* Best-effort charge-pump power-down after a 0xFC partial refresh (which leaves
+ * the analog section enabled). The next update sequence re-enables it anyway. */
+static esp_err_t ssd1681_power_down(ssd1681_panel_t *panel)
+{
+    if (!panel->analog_on) {
+        return ESP_OK;
+    }
+    panel->analog_on = false;
+    /* No refresh-done callback for the power-down pulse: it is not a new
+     * frame on the glass, and poll_busy() watches BUSY directly. */
+    esp_err_t err = ssd1681_start_sequence(panel, &SEQ_POWER_OFF, false);
+    if (err == ESP_OK) {
+        err = ssd1681_poll_busy(panel, SSD1681_POWER_DOWN_TIMEOUT_MS);
+    }
+    return err;
+}
+
+esp_err_t esp_lcd_ssd1681_wait_busy(esp_lcd_panel_handle_t panel, uint32_t timeout_ms)
+{
+    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid panel");
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
     esp_err_t ret = ESP_OK;
-    // --- Allocate epaper_panel memory on HEAP
-    epaper_panel_t *epaper_panel = NULL;
-    epaper_panel = calloc(1, sizeof(epaper_panel_t));
-    ESP_GOTO_ON_FALSE(epaper_panel, ESP_ERR_NO_MEM, err, TAG, "no mem for epaper panel");
-
-    // --- Construct panel & implement interface
-    // defaults
-    epaper_panel->_invert_color = false;
-    epaper_panel->_swap_xy = false;
-    epaper_panel->_mirror_x = false;
-    epaper_panel->_mirror_y = false;
-    epaper_panel->_framebuffer = NULL;
-    epaper_panel->gap_x = 0;
-    epaper_panel->gap_y = 0;
-    epaper_panel->bitmap_color = SSD1681_EPAPER_BITMAP_BLACK;
-    epaper_panel->full_refresh = true;
-    // configurations
-    epaper_panel->io = io;
-    epaper_panel->reset_gpio_num = panel_dev_config->reset_gpio_num;
-    epaper_panel->busy_gpio_num = epaper_ssd1681_conf->busy_gpio_num;
-    epaper_panel->reset_level = panel_dev_config->flags.reset_active_high;
-    epaper_panel->_non_copy_mode = epaper_ssd1681_conf->non_copy_mode;
-    // functions
-    epaper_panel->base.del = epaper_panel_del;
-    epaper_panel->base.reset = epaper_panel_reset;
-    epaper_panel->base.init = epaper_panel_init;
-    epaper_panel->base.draw_bitmap = epaper_panel_draw_bitmap;
-    epaper_panel->base.invert_color = epaper_panel_invert_color;
-    epaper_panel->base.set_gap = epaper_panel_set_gap;
-    epaper_panel->base.mirror = epaper_panel_mirror;
-    epaper_panel->base.swap_xy = epaper_panel_swap_xy;
-    epaper_panel->base.disp_on_off = epaper_panel_disp_on_off;
-    *ret_panel = &(epaper_panel->base);
-    // --- Init framebuffer
-    if (!(epaper_panel->_non_copy_mode)) {
-        epaper_panel->_framebuffer = heap_caps_malloc(SSD1681_EPD_1IN54_V2_WIDTH * SSD1681_EPD_1IN54_V2_HEIGHT / 8,
-                                     MALLOC_CAP_DMA);
-        ESP_RETURN_ON_FALSE(epaper_panel->_framebuffer, ESP_ERR_NO_MEM, TAG,
-                            "epaper_panel_draw_bitmap allocating buffer memory err");
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->sleeping) {
+        ESP_LOGW(TAG, "BUSY stays asserted in deep sleep; wake the panel first");
+        ret = ESP_ERR_INVALID_STATE;
+    } else {
+        ret = ssd1681_poll_busy(p, timeout_ms);
+        if (ret == ESP_OK) {
+            ret = ssd1681_power_down(p);
+        } else {
+            /* The waveform did not finish: the DC state of the film and the
+             * controller state are unknown, force a full refresh next time. */
+            p->needs_full = true;
+            p->ref_valid = false;
+        }
     }
-    // --- Init GPIO
-    // init RST GPIO
-    if (epaper_panel->reset_gpio_num >= 0) {
-        gpio_config_t io_conf = {
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
+}
+
+static esp_err_t ssd1681_set_window(ssd1681_panel_t *panel, int x_start, int y_start, int x_end, int y_end)
+{
+    esp_lcd_panel_io_handle_t io = panel->io;
+    /* X coordinates are byte addresses; require byte-aligned requested areas. */
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_RAMX_START_END,
+    (uint8_t[]) {
+        (uint8_t)(x_start >> 3), (uint8_t)(x_end >> 3)
+    }, 2), TAG, "RAM X window");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_RAMY_START_END,
+    (uint8_t[]) {
+        (uint8_t)(y_start & 0xff), (uint8_t)(y_start >> 8),
+        (uint8_t)(y_end & 0xff), (uint8_t)(y_end >> 8)
+    }, 4), TAG, "RAM Y window");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_INIT_X_ADDR,
+    (uint8_t[]) {
+        (uint8_t)(x_start >> 3)
+    }, 1), TAG, "RAM X cursor");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SET_INIT_Y_ADDR,
+    (uint8_t[]) {
+        (uint8_t)(y_start & 0xff), (uint8_t)(y_start >> 8)
+    }, 2), TAG, "RAM Y cursor");
+    return ESP_OK;
+}
+
+static esp_err_t ssd1681_write_plane(ssd1681_panel_t *panel, uint8_t cmd, const uint8_t *data, size_t len)
+{
+    /* esp_lcd_panel_io_tx_color() may use DMA; the native planes are allocated
+     * from DMA-capable memory so no bounce buffer is needed. */
+    return esp_lcd_panel_io_tx_color(panel->io, cmd, data, len);
+}
+
+/* TRICOLOR only: upload the RED plane shadow (RAM 0x26). On MONO, RAM 0x26
+ * is the PARTIAL reference maintained by the controller (RAM Ping-Pong) and
+ * callers never write it by hand. */
+static esp_err_t ssd1681_write_second_plane(ssd1681_panel_t *panel)
+{
+    return ssd1681_write_plane(panel, SSD1681_CMD_WRITE_RED_RAM, panel->second_ram, SSD1681_FRAME_BYTES);
+}
+
+esp_err_t esp_lcd_ssd1681_refresh_screen(esp_lcd_panel_handle_t panel, esp_lcd_ssd1681_refresh_mode_t mode)
+{
+    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid panel");
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    esp_err_t ret = ESP_OK;
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->sleeping) {
+        ESP_LOGE(TAG, "panel is asleep");
+        ret = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+    if (p->busy) {
+        ESP_LOGE(TAG, "previous refresh not finished");
+        ret = ESP_ERR_NOT_FINISHED;
+        goto out;
+    }
+
+    bool use_partial = (mode == SSD1681_REFRESH_PARTIAL);
+    if (use_partial && p->type == SSD1681_PANEL_TRICOLOR) {
+        /* 0x26 holds the RED plane: no reference frame, no partial refresh
+         * (warned once at panel creation). */
+        use_partial = false;
+    }
+    if (use_partial && p->needs_full) {
+        ESP_LOGI(TAG, "glass content unknown to the controller, running FULL");
+        use_partial = false;
+    }
+    uint8_t budget = p->partial_refresh_limit ? p->partial_refresh_limit : SSD1681_DEFAULT_PARTIAL_BUDGET;
+    if (use_partial && budget != ESP_LCD_SSD1681_PARTIAL_LIMIT_MANUAL && p->partial_refresh_count >= budget) {
+        /* Too many partial refreshes in a row would grey out the film. */
+        ESP_LOGI(TAG, "partial refresh budget exhausted, doing full refresh");
+        use_partial = false;
+    }
+
+    const ssd1681_update_ctrl2_reg_t *seq;
+    if (use_partial) {
+        ret = ssd1681_set_border(p, true);
+        if (ret != ESP_OK) {
+            goto out;
+        }
+        /* RAM 0x26 was re-synced by the draw that produced this frame (or
+         * the controller kept it current through the last mode-2 refresh);
+         * nothing else to prepare. */
+        if (p->partial_lut) {
+            /* Custom waveform: NOT temperature compensated (sequence 0xCF
+             * never reloads the temperature value). */
+            ret = ssd1681_write_lut(p, p->partial_lut);
+            if (ret != ESP_OK) {
+                goto out;
+            }
+            seq = &SEQ_DISPLAY_MODE_2_CUSTOM;
+            p->analog_on = false;
+        } else {
+            /* OTP Mode-2 waveform: temperature compensated, panel-matched.
+             * Sequence 0xFC leaves the charge pump on; it is powered down by
+             * esp_lcd_ssd1681_wait_busy() or the next sequence. */
+            seq = &SEQ_DISPLAY_MODE_2_OTP;
+            p->analog_on = true;
+        }
+        p->partial_refresh_count++;
+    } else {
+        /* 0xF7 reloads the temperature-selected OTP waveform and displays it;
+         * 0xC7 displays the current (custom) LUT in mode 1 without reloading
+         * the temperature. Either way every pixel is driven through the whole
+         * flash/anti-ghost sequence. */
+        ret = ssd1681_set_border(p, false);
+        if (ret != ESP_OK) {
+            goto out;
+        }
+        if (p->full_lut) {
+            /* Custom mode-1 waveform: NOT temperature compensated (sequence
+             * 0xC7 never reloads the temperature value). */
+            ret = ssd1681_write_lut(p, p->full_lut);
+            if (ret != ESP_OK) {
+                goto out;
+            }
+            seq = &SEQ_DISPLAY_MODE_1_CUSTOM;
+        } else {
+            seq = &SEQ_DISPLAY_MODE_1;
+        }
+        p->analog_on = false;   /* 0xF7 and 0xC7 both power down by themselves */
+        p->partial_refresh_count = 0;
+        p->needs_full = false;
+        /* Mode 1 does not update the ping-pong reference (datasheet remark);
+         * the driver re-syncs it before the next PARTIAL. */
+        p->ref_valid = false;
+    }
+
+    p->last_refresh.mode = use_partial ? SSD1681_REFRESH_PARTIAL : SSD1681_REFRESH_FULL;
+    ret = ssd1681_start_sequence(p, seq, true);
+    if (ret != ESP_OK) {
+        /* The sequence may be half-sent; the controller state is unknown. */
+        p->needs_full = true;
+    }
+out:
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
+}
+
+esp_err_t esp_lcd_new_panel_ssd1681(const esp_lcd_panel_io_handle_t io,
+                                    const esp_lcd_panel_dev_config_t *panel_dev_config,
+                                    esp_lcd_panel_handle_t *ret_panel)
+{
+    ESP_RETURN_ON_FALSE(io && panel_dev_config && ret_panel && panel_dev_config->vendor_config,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid argument");
+    const esp_lcd_ssd1681_config_t *cfg = panel_dev_config->vendor_config;
+    ESP_RETURN_ON_FALSE(cfg->busy_gpio_num >= 0, ESP_ERR_NOT_SUPPORTED, TAG,
+                        "BUSY pin is required for safe waveform completion");
+    ESP_RETURN_ON_FALSE(cfg->type == SSD1681_PANEL_MONO || cfg->type == SSD1681_PANEL_TRICOLOR,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid panel type");
+
+    /* C bit-field allocation order is implementation-defined; GCC/Clang on
+     * the little-endian ESP targets allocate from the LSB, which the 0x22
+     * sequence structs rely on. Verify the composed bytes against the
+     * datasheet's official sequence values once, so any compiler surprise
+     * becomes a loud panel-creation error instead of corrupted driving. */
+    ESP_RETURN_ON_FALSE(SEQ_DISPLAY_MODE_1.val == 0xF7 &&
+                        SEQ_DISPLAY_MODE_1_CUSTOM.val == 0xC7 &&
+                        SEQ_DISPLAY_MODE_2_OTP.val == 0xFC &&
+                        SEQ_DISPLAY_MODE_2_CUSTOM.val == 0xCF &&
+                        SEQ_POWER_OFF.val == 0x83,
+                        ESP_ERR_INVALID_STATE, TAG, "0x22 bit-field layout mismatch");
+
+    ssd1681_panel_t *p = heap_caps_calloc(1, sizeof(ssd1681_panel_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    ESP_RETURN_ON_FALSE(p, ESP_ERR_NO_MEM, TAG, "no memory for panel");
+    p->io = io;
+    p->reset_gpio_num = panel_dev_config->reset_gpio_num;
+    p->reset_active_high = panel_dev_config->flags.reset_active_high;
+    p->busy_gpio_num = cfg->busy_gpio_num;
+    p->busy_low_active = cfg->busy_low_active;
+    p->type = cfg->type;
+    if (p->type == SSD1681_PANEL_TRICOLOR) {
+        ESP_LOGW(TAG, "tri-color panel: PARTIAL requests always run as FULL (RAM 0x26 holds the RED plane)");
+    }
+    p->partial_refresh_limit = cfg->partial_refresh_limit;
+    p->partial_lut = cfg->partial_lut;
+    p->full_lut = cfg->full_lut;
+    /* RAM Ping-Pong is a Display Mode 2 feature: mono panels only. */
+    p->ping_pong = (cfg->type == SSD1681_PANEL_MONO);
+    p->needs_full = true;
+    p->ref_valid = false;
+    p->busy = false;
+    p->sleeping = false;
+    p->analog_on = false;
+    p->lock = xSemaphoreCreateRecursiveMutex();
+    if (!p->lock) {
+        free(p);
+        ESP_LOGE(TAG, "no memory for panel lock");
+        return ESP_ERR_NO_MEM;
+    }
+
+    p->bw_ram = heap_caps_calloc(1, SSD1681_FRAME_BYTES, MALLOC_CAP_DMA);
+    /* RAM 0x26 on MONO is the controller-managed PARTIAL reference (no
+     * shadow; the REF hatch writes the caller's buffer directly).
+     * TRICOLOR uses a shadow for the RED plane from the start. */
+    const bool need_second_plane = (p->type == SSD1681_PANEL_TRICOLOR);
+    if (need_second_plane) {
+        p->second_ram = heap_caps_calloc(1, SSD1681_FRAME_BYTES, MALLOC_CAP_DMA);
+    }
+    if (!p->bw_ram || (need_second_plane && !p->second_ram)) {
+        free(p->bw_ram);
+        free(p->second_ram);
+        vSemaphoreDelete(p->lock);
+        free(p);
+        ESP_LOGE(TAG, "no memory for frame planes");
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (p->reset_gpio_num >= 0) {
+        gpio_config_t rst = {
+            .pin_bit_mask = 1ULL << p->reset_gpio_num,
             .mode = GPIO_MODE_OUTPUT,
-            .pin_bit_mask = 1ULL << panel_dev_config->reset_gpio_num,
         };
-        ESP_GOTO_ON_ERROR(gpio_config(&io_conf), err, TAG, "configure GPIO for RST line err");
-    }
-    // init BUSY GPIO
-    if (epaper_panel->busy_gpio_num >= 0) {
-        gpio_config_t io_conf = {
-            .mode = GPIO_MODE_INPUT,
-            .pull_down_en = 0x01,
-            .pin_bit_mask = 1ULL << epaper_panel->busy_gpio_num,
-        };
-        io_conf.intr_type = GPIO_INTR_NEGEDGE;
-        ESP_LOGI(TAG, "Add handler for GPIO %d", epaper_panel->busy_gpio_num);
-        ESP_GOTO_ON_ERROR(gpio_config(&io_conf), err, TAG, "configure GPIO for BUSY line err");
-        ESP_GOTO_ON_ERROR(gpio_isr_handler_add(epaper_panel->busy_gpio_num, epaper_driver_gpio_isr_handler, epaper_panel),
-                          err, TAG, "configure GPIO for BUSY line err");
-        // Enable GPIO intr only before refreshing, to avoid other commands caused intr trigger
-        gpio_intr_disable(epaper_panel->busy_gpio_num);
-    }
-    ESP_LOGD(TAG, "new epaper panel @%p", epaper_panel);
-    return ret;
-err:
-    if (epaper_panel) {
-        if (panel_dev_config->reset_gpio_num >= 0) {
-            gpio_reset_pin(panel_dev_config->reset_gpio_num);
-        }
-        if (epaper_ssd1681_conf->busy_gpio_num >= 0) {
-            gpio_reset_pin(epaper_ssd1681_conf->busy_gpio_num);
-        }
-        free(epaper_panel);
-    }
-    return ret;
-}
-
-static esp_err_t epaper_panel_del(esp_lcd_panel_t *panel)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    // --- Reset used GPIO pins
-    if ((epaper_panel->reset_gpio_num) >= 0) {
-        gpio_reset_pin(epaper_panel->reset_gpio_num);
-    }
-    gpio_reset_pin(epaper_panel->busy_gpio_num);
-    // --- Free allocated RAM
-    if ((epaper_panel->_framebuffer) && (!(epaper_panel->_non_copy_mode))) {
-        // Should not free if buffer is not allocated by driver
-        free(epaper_panel->_framebuffer);
-    }
-    ESP_LOGD(TAG, "del ssd1681 epaper panel @%p", epaper_panel);
-    free(epaper_panel);
-    return ESP_OK;
-}
-
-static esp_err_t epaper_panel_reset(esp_lcd_panel_t *panel)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    esp_lcd_panel_io_handle_t io = epaper_panel->io;
-
-    // perform hardware reset
-    if (epaper_panel->reset_gpio_num >= 0) {
-        ESP_RETURN_ON_ERROR(gpio_set_level(epaper_panel->reset_gpio_num, epaper_panel->reset_level), TAG,
-                            "gpio_set_level error");
-        vTaskDelay(pdMS_TO_TICKS(10));
-        ESP_RETURN_ON_ERROR(gpio_set_level(epaper_panel->reset_gpio_num, !epaper_panel->reset_level), TAG,
-                            "gpio_set_level error");
-        vTaskDelay(pdMS_TO_TICKS(10));
-    } else {
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SWRST, NULL, 0), TAG,
-                            "param SSD1681_CMD_SWRST err");
-    }
-    panel_epaper_wait_busy(panel);
-    return ESP_OK;
-}
-
-esp_err_t epaper_panel_set_bitmap_color(esp_lcd_panel_t *panel, esp_lcd_ssd1681_bitmap_color_t color)
-{
-    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "panel handler is NULL");
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    epaper_panel->bitmap_color = color;
-    return ESP_OK;
-}
-
-static esp_err_t epaper_panel_init(esp_lcd_panel_t *panel)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    esp_lcd_panel_io_handle_t io = epaper_panel->io;
-    // --- SWRST
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SWRST, NULL, 0), TAG,
-                        "param SSD1681_CMD_SWRST err");
-    panel_epaper_wait_busy(panel);
-    // --- Driver Output Control
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_OUTPUT_CTRL,
-                        SSD1681_PARAM_OUTPUT_CTRL, 3), TAG, "SSD1681_CMD_OUTPUT_CTRL err");
-
-    // --- Border Waveform Control
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_SET_BORDER_WAVEFORM, (uint8_t[]) {
-        SSD1681_PARAM_BORDER_WAVEFORM
-    }, 1), TAG, "SSD1681_CMD_SET_BORDER_WAVEFORM err");
-
-    // --- Temperature Sensor Control
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_SET_TEMP_SENSOR, (uint8_t[]) {
-        SSD1681_PARAM_TEMP_SENSOR
-    }, 1), TAG, "SSD1681_CMD_SET_TEMP_SENSOR err");
-    // --- Load built-in waveform LUT
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_SET_DISP_UPDATE_CTRL, (uint8_t[]) {
-        SSD1681_PARAM_DISP_UPDATE_MODE_1
-    }, 1), TAG, "SSD1681_CMD_SET_DISP_UPDATE_CTRL err");
-    // --- Display end option
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_SET_END_OPTION, (uint8_t[]) {
-        SSD1681_PARAM_END_OPTION_KEEP
-    }, 1), TAG, "SSD1681_CMD_SET_END_OPTION err");
-    // --- Active Display Update Sequence
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_ACTIVE_DISP_UPDATE_SEQ, NULL, 0), TAG,
-                        "param SSD1681_CMD_SET_DISP_UPDATE_CTRL err");
-    panel_epaper_wait_busy(panel);
-
-    return ESP_OK;
-}
-
-static esp_err_t
-epaper_panel_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int x_end, int y_end, const void *color_data)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    if (gpio_get_level(epaper_panel->busy_gpio_num)) {
-        return ESP_ERR_NOT_FINISHED;
-    }
-    x_start += epaper_panel->gap_x;
-    x_end += epaper_panel->gap_x;
-    y_start += epaper_panel->gap_y;
-    y_end += epaper_panel->gap_y;
-    // --- Assert & check configuration
-    if (epaper_panel->_non_copy_mode) {
-        ESP_RETURN_ON_FALSE(!(epaper_panel->_swap_xy), ESP_ERR_INVALID_ARG, TAG,
-                            "swap-xy is unavailable when enabling non-copy mode");
-        ESP_RETURN_ON_FALSE(!(epaper_panel->_mirror_y), ESP_ERR_INVALID_ARG, TAG,
-                            "mirror_y is unavailable when enabling non-copy mode");
-    }
-    ESP_RETURN_ON_FALSE(color_data, ESP_ERR_INVALID_ARG, TAG, "bitmap is null");
-    ESP_RETURN_ON_FALSE((x_start < x_end)
-                        && (y_start < y_end), ESP_ERR_INVALID_ARG, TAG, "start position must be smaller than end position");
-    // --- Calculate coordinates & sizes
-    int len_x = abs(x_start - x_end);
-    int len_y = abs(y_start - y_end);
-    x_end --; y_end --;
-    int buffer_size = len_x * len_y / 8;
-    // --- Data copy & preprocess
-    // prepare buffer
-    if (epaper_panel->_non_copy_mode) {
-        // Use user-passed framebuffer
-        epaper_panel->_framebuffer = (uint8_t *)color_data;
-        if (!esp_ptr_dma_capable(epaper_panel->_framebuffer)) {
-            ESP_LOGW(TAG, "Bitmap not DMA capable, use DMA capable memory to avoid additional data copy.");
-        }
-    } else {
-        // Copy & convert image according to configuration
-        process_bitmap(panel, len_x, len_y, buffer_size, color_data);
-    }
-    // --- Set cursor & data entry sequence
-    if ((!(epaper_panel->_mirror_x)) && (!(epaper_panel->_mirror_y))) {
-        // --- Cursor Settings
-        ESP_RETURN_ON_ERROR(epaper_set_area(epaper_panel->io, x_start, y_start, x_end, y_end), TAG,
-                            "epaper_set_area() error");
-        ESP_RETURN_ON_ERROR(epaper_set_cursor(epaper_panel->io, x_start, y_start), TAG,
-                            "epaper_set_cursor() error");
-        // --- Data Entry Sequence Setting
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_DATA_ENTRY_MODE, (uint8_t[]) {
-            SSD1681_PARAM_DATA_ENTRY_MODE_3
-        }, 1), TAG, "SSD1681_CMD_DATA_ENTRY_MODE err");
-    }
-    if ((!(epaper_panel->_mirror_x)) && (epaper_panel->_mirror_y)) {
-        // --- Cursor Settings
-        ESP_RETURN_ON_ERROR(epaper_set_area(epaper_panel->io, x_start, y_start + len_y - 1, x_end, y_end + len_y - 1), TAG,
-                            "epaper_set_area() error");
-        ESP_RETURN_ON_ERROR(epaper_set_cursor(epaper_panel->io, x_start, y_start + len_y - 1), TAG,
-                            "epaper_set_cursor() error");
-        // --- Data Entry Sequence Setting
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_DATA_ENTRY_MODE, (uint8_t[]) {
-            SSD1681_PARAM_DATA_ENTRY_MODE_1
-        }, 1), TAG, "SSD1681_CMD_DATA_ENTRY_MODE err");
-    }
-    if (((epaper_panel->_mirror_x)) && (!(epaper_panel->_mirror_y))) {
-        // --- Cursor Settings
-        ESP_RETURN_ON_ERROR(epaper_set_area(epaper_panel->io, x_start, y_start + len_y - 1, x_end, y_end + len_y - 1), TAG,
-                            "epaper_set_area() error");
-        ESP_RETURN_ON_ERROR(epaper_set_cursor(epaper_panel->io, x_start, y_start + len_y - 1), TAG,
-                            "epaper_set_cursor() error");
-        // --- Data Entry Sequence Setting
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_DATA_ENTRY_MODE, (uint8_t[]) {
-            SSD1681_PARAM_DATA_ENTRY_MODE_1
-        }, 1), TAG, "SSD1681_CMD_DATA_ENTRY_MODE err");
-    }
-    if (((epaper_panel->_mirror_x)) && (epaper_panel->_mirror_y)) {
-        // --- Cursor Settings
-        ESP_RETURN_ON_ERROR(epaper_set_area(epaper_panel->io, x_start, y_start, x_end, y_end), TAG,
-                            "epaper_set_area() error");
-        ESP_RETURN_ON_ERROR(epaper_set_cursor(epaper_panel->io, x_start, y_start), TAG,
-                            "epaper_set_cursor() error");
-        // --- Data Entry Sequence Setting
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_DATA_ENTRY_MODE, (uint8_t[]) {
-            SSD1681_PARAM_DATA_ENTRY_MODE_3
-        }, 1), TAG, "SSD1681_CMD_DATA_ENTRY_MODE err");
-    }
-    // --- Send bitmap to e-Paper VRAM
-    if (epaper_panel->bitmap_color == SSD1681_EPAPER_BITMAP_BLACK) {
-        ESP_RETURN_ON_ERROR(panel_epaper_set_vram(epaper_panel->io, (uint8_t *) (epaper_panel->_framebuffer), NULL,
-                            (len_x * len_y / 8)),
-                            TAG, "panel_epaper_set_vram error");
-    } else if (epaper_panel->bitmap_color == SSD1681_EPAPER_BITMAP_RED) {
-        ESP_RETURN_ON_ERROR(panel_epaper_set_vram(epaper_panel->io, NULL, (uint8_t *) (epaper_panel->_framebuffer),
-                            (len_x * len_y / 8)),
-                            TAG, "panel_epaper_set_vram error");
-    }
-    // --- Refresh the display, show image in VRAM
-    // tx_param will wait until DMA transaction finishes, so it is safe to call panel_epaper_refresh_screen at once.
-    // The driver will not call the `epaper_panel_refresh_screen` automatically, please call it manually.
-    return ESP_OK;
-}
-
-static esp_err_t epaper_panel_invert_color(esp_lcd_panel_t *panel, bool invert_color_data)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    epaper_panel->_invert_color = invert_color_data;
-    return ESP_OK;
-}
-
-static esp_err_t epaper_panel_mirror(esp_lcd_panel_t *panel, bool mirror_x, bool mirror_y)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    if (mirror_y) {
-        if (epaper_panel->_non_copy_mode) {
-            ESP_LOGE(TAG, "mirror_y is unavailable when enabling non-copy mode");
-            return ESP_ERR_INVALID_ARG;
+        esp_err_t err = gpio_config(&rst);
+        if (err != ESP_OK) {
+            free(p->bw_ram); free(p->second_ram); vSemaphoreDelete(p->lock); free(p);
+            return err;
         }
     }
-    epaper_panel->_mirror_x = mirror_x;
-    epaper_panel->_mirror_y = mirror_y;
-
-    return ESP_OK;
-}
-
-static esp_err_t epaper_panel_swap_xy(esp_lcd_panel_t *panel, bool swap_axes)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    if (swap_axes) {
-        if (epaper_panel->_non_copy_mode) {
-            ESP_LOGE(TAG, "swap_xy is unavailable when enabling non-copy mode");
-            return ESP_ERR_INVALID_ARG;
-        }
-    }
-    epaper_panel->_swap_xy = swap_axes;
-    return ESP_OK;
-}
-
-static esp_err_t epaper_panel_set_gap(esp_lcd_panel_t *panel, int x_gap, int y_gap)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    epaper_panel->gap_x = x_gap;
-    epaper_panel->gap_y = y_gap;
-    return ESP_OK;
-}
-
-static esp_err_t epaper_panel_disp_on_off(esp_lcd_panel_t *panel, bool on_off)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    esp_lcd_panel_io_handle_t io = epaper_panel->io;
-    if (on_off) {
-        // Turn on display
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_SET_DISP_UPDATE_CTRL, (uint8_t[]) {
-            SSD1681_PARAM_DISP_UPDATE_MODE_1
-        }, 1), TAG, "SSD1681_CMD_SET_DISP_UPDATE_CTRL err");
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_ACTIVE_DISP_UPDATE_SEQ, NULL, 0), TAG,
-                            "SSD1681_CMD_ACTIVE_DISP_UPDATE_SEQ err");
-        panel_epaper_wait_busy(panel);
-    } else {
-        // Sleep mode, BUSY pin will keep HIGH after entering sleep mode
-        // Perform reset and re-run init to resume the display
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(epaper_panel->io, SSD1681_CMD_SLEEP_CTRL, (uint8_t[]) {
-            SSD1681_PARAM_SLEEP_MODE_1
-        }, 1), TAG, "SSD1681_CMD_SLEEP_CTRL err");
-        // BUSY pin will stay HIGH, so do not call panel_epaper_wait_busy() here
-    }
-
-    return ESP_OK;
-}
-
-static esp_err_t process_bitmap(esp_lcd_panel_t *panel, int len_x, int len_y, int buffer_size, const void *color_data)
-{
-    epaper_panel_t *epaper_panel = __containerof(panel, epaper_panel_t, base);
-    // --- Convert image according to configuration
-    if ((!(epaper_panel->_mirror_x)) && (!(epaper_panel->_mirror_y))) {
-        if (!(epaper_panel->_non_copy_mode)) {
-            if (epaper_panel->_swap_xy) {
-                memset(epaper_panel->_framebuffer, 0, 200 * 200 / 8);
-                for (int i = 0; i < buffer_size * 8; i++) {
-                    uint8_t bitmap_byte = ((uint8_t *) (color_data))[i / 8];
-                    uint8_t bitmap_pixel = (bitmap_byte & (0x01 << (7 - (i % 8)))) ? 0x01 : 0x00;
-                    (epaper_panel->_framebuffer)[((i * len_y / 8) % buffer_size) + (i / 8 / len_x)] |= (bitmap_pixel << (7 - ((
-                                i / len_x) % 8)));
-                }
-            } else {
-                for (int i = 0; i < buffer_size; i++) {
-                    (epaper_panel->_framebuffer)[i] = ((uint8_t *) (color_data))[i];
-                }
-            }
-        }
-    }
-    if ((!(epaper_panel->_mirror_x)) && (epaper_panel->_mirror_y)) {
-        if (epaper_panel->_swap_xy) {
-            memset((epaper_panel->_framebuffer), 0, 200 * 200 / 8);
-            for (int i = 0; i < buffer_size * 8; i++) {
-                uint8_t bitmap_byte = ((uint8_t *) (color_data))[i / 8];
-                uint8_t bitmap_pixel = (bitmap_byte & (0x01 << (7 - (i % 8)))) ? 0x01 : 0x00;
-                (epaper_panel->_framebuffer)[buffer_size - (((i * len_y / 8) % buffer_size) + (i / 8 / len_x)) - 1] |=
-                    (bitmap_pixel << (((i / len_x) % 8)));
-            }
-        } else {
-            for (int i = 0; i < buffer_size; i++) {
-                (epaper_panel->_framebuffer)[buffer_size - i - 1] = byte_reverse(((uint8_t *)(color_data))[i]);
-            }
-        }
-    }
-    if (((epaper_panel->_mirror_x)) && (!(epaper_panel->_mirror_y))) {
-        if (!(epaper_panel->_non_copy_mode)) {
-            if (epaper_panel->_swap_xy) {
-                memset((epaper_panel->_framebuffer), 0, 200 * 200 / 8);
-                for (int i = 0; i < buffer_size * 8; i++) {
-                    uint8_t bitmap_byte = ((uint8_t *) (color_data))[i / 8];
-                    uint8_t bitmap_pixel = (bitmap_byte & (0x01 << (7 - (i % 8)))) ? 0x01 : 0x00;
-                    (epaper_panel->_framebuffer)[((i * len_y / 8) % buffer_size) + (i / 8 / len_x)] |= (bitmap_pixel << (7 - ((
-                                i / len_x) % 8)));
-                }
-            } else {
-                for (int i = 0; i < buffer_size; i++) {
-                    (epaper_panel->_framebuffer)[i] = ((uint8_t *) (color_data))[i];
-                }
-            }
-        }
-    }
-    if (((epaper_panel->_mirror_x)) && (epaper_panel->_mirror_y)) {
-        if (epaper_panel->_swap_xy) {
-            memset((epaper_panel->_framebuffer), 0, 200 * 200 / 8);
-            for (int i = 0; i < buffer_size * 8; i++) {
-                uint8_t bitmap_byte = ((uint8_t *) (color_data))[i / 8];
-                uint8_t bitmap_pixel = (bitmap_byte & (0x01 << (7 - (i % 8)))) ? 0x01 : 0x00;
-                (epaper_panel->_framebuffer)[buffer_size - (((i * len_y / 8) % buffer_size) + (i / 8 / len_x)) - 1] |=
-                    (bitmap_pixel << (((i / len_x) % 8)));
-            }
-        } else {
-            for (int i = 0; i < buffer_size; i++) {
-                (epaper_panel->_framebuffer)[buffer_size - i - 1] = byte_reverse(((uint8_t *)(color_data))[i]);
-            }
-        }
-    }
-
-    return ESP_OK;
-}
-
-static inline uint8_t byte_reverse(uint8_t data)
-{
-    static uint8_t _4bit_reverse_lut[] =  {
-        0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E,
-        0x01, 0x09, 0x05, 0x0D, 0x03, 0x0B, 0x07, 0x0F
+    /* Idle level = !active level: bias the line so a disconnected BUSY
+     * reads idle rather than permanently busy, and end the waveform on the
+     * edge that returns the line to idle. */
+    gpio_config_t busy = {
+        .pin_bit_mask = 1ULL << p->busy_gpio_num,
+        .mode = GPIO_MODE_INPUT,
+        .intr_type = p->busy_low_active ? GPIO_INTR_POSEDGE : GPIO_INTR_NEGEDGE,
     };
-    uint8_t result = 0x00;
-    // Reverse low 4 bits
-    result |= (uint8_t)((_4bit_reverse_lut[data & 0x0f]) << 4);
-    // Reverse high 4 bits
-    result |= _4bit_reverse_lut[data >> 4];
-    return result;
+    if (p->busy_low_active) {
+        busy.pull_up_en = GPIO_PULLUP_ENABLE;
+    } else {
+        busy.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    }
+    esp_err_t err = gpio_config(&busy);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+    err = gpio_isr_handler_add(p->busy_gpio_num, busy_isr, p);
+    if (err != ESP_OK) {
+        goto fail;
+    }
+    gpio_intr_disable(p->busy_gpio_num);
+
+    p->base.del = panel_ssd1681_del;
+    p->base.reset = panel_ssd1681_reset;
+    p->base.init = panel_ssd1681_init;
+    p->base.draw_bitmap = panel_ssd1681_draw_bitmap;
+    p->base.invert_color = panel_ssd1681_invert_color;
+    p->base.mirror = panel_ssd1681_mirror;
+    p->base.swap_xy = panel_ssd1681_swap_xy;
+    p->base.set_gap = panel_ssd1681_set_gap;
+    p->base.disp_on_off = panel_ssd1681_disp_on_off;
+    *ret_panel = &p->base;
+    return ESP_OK;
+
+fail:
+    if (p->reset_gpio_num >= 0) {
+        gpio_reset_pin(p->reset_gpio_num);
+    }
+    gpio_reset_pin(p->busy_gpio_num);
+    free(p->bw_ram);
+    free(p->second_ram);
+    vSemaphoreDelete(p->lock);
+    free(p);
+    return err;
+}
+
+static esp_err_t panel_ssd1681_del(esp_lcd_panel_t *panel)
+{
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->busy_gpio_num >= 0) {
+        gpio_isr_handler_remove(p->busy_gpio_num);
+        gpio_reset_pin(p->busy_gpio_num);
+    }
+    if (p->reset_gpio_num >= 0) {
+        gpio_reset_pin(p->reset_gpio_num);
+    }
+    free(p->bw_ram);
+    free(p->second_ram);
+    xSemaphoreGiveRecursive(p->lock);
+    vSemaphoreDelete(p->lock);
+    free(p);
+    return ESP_OK;
+}
+
+static esp_err_t panel_ssd1681_reset(esp_lcd_panel_t *panel)
+{
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    esp_err_t ret = ESP_OK;
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->busy) {
+        /* Toggling reset during a waveform corrupts the drive and stresses
+         * the charge pump. */
+        ESP_LOGE(TAG, "cannot reset while refreshing");
+        ret = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+    if (p->reset_gpio_num >= 0) {
+        gpio_set_level(p->reset_gpio_num, p->reset_active_high);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        gpio_set_level(p->reset_gpio_num, !p->reset_active_high);
+    } else {
+        esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_SWRST, NULL, 0);
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+    /* RAM survives a hardware reset but no longer matches the glass. All
+     * registers, including the RAM content option, return to their POR. */
+    p->sleeping = false;
+    p->needs_full = true;
+    p->inverted = false;
+    p->analog_on = false;
+    p->ref_valid = false;
+    if (p->ping_pong) {
+        /* The reset cleared register 0x37 back to POR: re-arm the
+         * controller-managed PARTIAL reference. */
+        ret = ssd1681_enable_ping_pong(p);
+        if (ret != ESP_OK) {
+            goto out;
+        }
+    }
+    if (p->host_temperature) {
+        /* The reset also dropped the temperature source selection: replay
+         * it and the cached host reading. */
+        ret = ssd1681_apply_temperature_source(p);
+        if (ret != ESP_OK) {
+            goto out;
+        }
+    }
+    ret = ssd1681_poll_busy(p, SSD1681_RESET_BUSY_TIMEOUT_MS);
+out:
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
+}
+
+static esp_err_t panel_ssd1681_init(esp_lcd_panel_t *panel)
+{
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    esp_lcd_panel_io_handle_t io = p->io;
+    esp_err_t ret = ESP_OK;
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->sleeping) {
+        /* Deep sleep ignores the SPI interface; a reset is required first
+         * (esp_lcd_panel_disp_on_off(panel, true) does both). */
+        ESP_LOGE(TAG, "panel is asleep; reset it before init");
+        ret = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+
+    ESP_GOTO_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_SWRST, NULL, 0), out, TAG, "soft reset");
+    ESP_GOTO_ON_ERROR(ssd1681_poll_busy(p, SSD1681_RESET_BUSY_TIMEOUT_MS), out, TAG, "wait after soft reset");
+    p->sleeping = false;
+    p->analog_on = false;
+    p->needs_full = true;
+    p->inverted = false;   /* SWRST restores the RAM content option to POR */
+
+    ESP_GOTO_ON_ERROR(ssd1681_write_driver_output(p), out, TAG, "driver output");
+    ESP_GOTO_ON_ERROR(esp_lcd_panel_io_tx_param(io, SSD1681_CMD_DATA_ENTRY_MODE,
+    (uint8_t[]) {
+        SSD1681_PARAM_DATA_ENTRY_MODE_Y_X
+    }, 1), out, TAG, "data entry");
+    ESP_GOTO_ON_ERROR(ssd1681_set_window(p, 0, 0, SSD1681_WIDTH - 1, SSD1681_HEIGHT - 1), out, TAG, "full RAM window");
+    ESP_GOTO_ON_ERROR(ssd1681_set_border(p, false), out, TAG, "border waveform");
+    ESP_GOTO_ON_ERROR(ssd1681_apply_temperature_source(p), out, TAG, "temperature source");
+
+    if (p->ping_pong) {
+        /* Display Mode 2 "RAM Ping-Pong": with F[6] set, the controller
+         * itself keeps the displayed frame as the reference of the next
+         * partial refresh, so the application only writes RAM 0x24. The
+         * register is cleared by every (soft) reset, hence reprogrammed
+         * here. reset() re-arms it as well, for callers that reset without
+         * re-running init(). */
+        ESP_GOTO_ON_ERROR(ssd1681_enable_ping_pong(p), out, TAG, "enable RAM ping-pong");
+    }
+
+    /* Boot shadows to clean white and upload: BW = 1 (LUT1 white); RED off
+     * on TRICOLOR. RAM 0x26 on MONO needs no clear here: ref_valid is
+     * false, so the first PARTIAL-eligible draw re-seeds it from the
+     * shadow anyway, and every FULL refresh that follows invalidates it
+     * again. */
+    memset(p->bw_ram, 0xff, SSD1681_FRAME_BYTES);
+    ESP_GOTO_ON_ERROR(ssd1681_write_plane(p, SSD1681_CMD_WRITE_BW_RAM, p->bw_ram, SSD1681_FRAME_BYTES),
+                      out, TAG, "clear BW RAM");
+    if (p->type == SSD1681_PANEL_TRICOLOR) {
+        memset(p->second_ram, 0x00, SSD1681_FRAME_BYTES);
+        ESP_GOTO_ON_ERROR(ssd1681_write_second_plane(p), out, TAG, "clear RED RAM");
+    }
+    p->partial_refresh_count = 0;
+    p->ref_valid = false;
+out:
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
+}
+
+/* 0x01 (Driver Output Control): A[8:0] = gate lines - 1, B[0] = TB. The MUX
+ * field is fixed at the panel's 200 gates (see the geometry note on
+ * esp_lcd_ssd1681_config_t); only the scan direction is runtime state. */
+static esp_err_t ssd1681_write_driver_output(ssd1681_panel_t *p)
+{
+    const uint8_t scan = p->mirror_y ? SSD1681_OUTPUT_CTRL_TB_SCAN_REVERSE : 0x00;
+    return esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_OUTPUT_CTRL,
+    (uint8_t[]) {
+        (uint8_t)(SSD1681_HEIGHT - 1), 0x00, scan
+    }, 3);
+}
+
+/* Upload the merged plane shadows with a full RAM window. TRICOLOR puts the
+ * RED shadow in 0x26 next to the BW plane; on MONO only RAM 0x24 goes up
+ * (the reference is controller-maintained, or seeded directly by the REF
+ * hatch in draw_bitmap). */
+static esp_err_t ssd1681_upload_planes(ssd1681_panel_t *p)
+{
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_DATA_ENTRY_MODE,
+    (uint8_t[]) {
+        SSD1681_PARAM_DATA_ENTRY_MODE_Y_X
+    }, 1), TAG, "data entry");
+    ESP_RETURN_ON_ERROR(ssd1681_set_window(p, 0, 0, SSD1681_WIDTH - 1, SSD1681_HEIGHT - 1), TAG, "set RAM window");
+    ESP_RETURN_ON_ERROR(ssd1681_write_plane(p, SSD1681_CMD_WRITE_BW_RAM, p->bw_ram, SSD1681_FRAME_BYTES),
+                        TAG, "write BW plane");
+    if (p->type == SSD1681_PANEL_TRICOLOR) {
+        ESP_RETURN_ON_ERROR(ssd1681_write_second_plane(p), TAG, "write RED plane");
+    }
+    return ESP_OK;
+}
+
+/* Inject a host-side temperature into the controller's temperature register
+ * (command 0x1A), so the "load temperature" step of the next update sequence
+ * selects the matching OTP waveform slot. The register holds a 12-bit
+ * fixed-point value (celsius * 16, two's complement) in the top 12 bits of
+ * two data bytes: A11..A4, then A3..A0 << 4. */
+static esp_err_t ssd1681_write_temperature(ssd1681_panel_t *p, int16_t celsius)
+{
+    if (celsius > 127) {
+        celsius = 127;
+    } else if (celsius < -128) {
+        celsius = -128;
+    }
+    const int32_t reg = (int32_t)celsius * 16;
+    const uint8_t data[2] = {
+        (uint8_t)((reg >> 4) & 0xff),
+        (uint8_t)((reg & 0x0f) << 4),
+    };
+    return esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_WRITE_TEMPERATURE, data, 2);
+}
+
+/* Program the temperature source (0x18) and, for the host source, the
+ * cached reading into 0x1A. Called from init()/reset() because every reset
+ * returns 0x18 to its POR value (internal sensor), and from
+ * esp_lcd_ssd1681_set_temperature(). */
+static esp_err_t ssd1681_apply_temperature_source(ssd1681_panel_t *p)
+{
+    const uint8_t source = p->host_temperature ? SSD1681_PARAM_TEMP_HOST
+                           : SSD1681_PARAM_TEMP_INTERNAL;
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_SET_TEMP_SENSOR, &source, 1),
+                        TAG, "temperature source");
+    if (p->host_temperature) {
+        ESP_RETURN_ON_ERROR(ssd1681_write_temperature(p, p->host_temperature_c),
+                            TAG, "host temperature");
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_lcd_ssd1681_set_temperature(esp_lcd_panel_handle_t panel, int16_t celsius)
+{
+    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid panel");
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    esp_err_t ret = ESP_OK;
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->busy || p->sleeping) {
+        /* Writes are dropped while a waveform runs and the interface is
+         * dead in deep sleep; the shadow would desync from the registers. */
+        ESP_LOGE(TAG, "cannot set temperature while %s", p->sleeping ? "asleep" : "refreshing");
+        ret = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+    if (celsius > 127) {
+        celsius = 127;
+    } else if (celsius < -128) {
+        celsius = -128;
+    }
+    /* The first call switches the "load temperature" step from the
+     * built-in sensor to the host register (0x18 = 0x48); the choice is
+     * sticky for this panel handle and replayed by reset()/init(). */
+    const bool was_host = p->host_temperature;
+    const int16_t was_c = p->host_temperature_c;
+    p->host_temperature = true;
+    p->host_temperature_c = celsius;
+    ret = ssd1681_apply_temperature_source(p);
+    if (ret != ESP_OK) {
+        p->host_temperature = was_host;
+        p->host_temperature_c = was_c;
+    }
+out:
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
+}
+
+/* Select the RAM plane written by the following draw_bitmap() calls. */
+esp_err_t esp_lcd_ssd1681_set_bitmap_plane(
+    esp_lcd_panel_handle_t panel,
+    esp_lcd_ssd1681_bitmap_plane_t plane)
+{
+    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid panel");
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    ESP_RETURN_ON_FALSE(plane == SSD1681_BITMAP_PLANE_BW || plane == SSD1681_BITMAP_PLANE_RED
+                        || plane == SSD1681_BITMAP_PLANE_REF,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid plane");
+    if (plane == SSD1681_BITMAP_PLANE_RED) {
+        ESP_RETURN_ON_FALSE(p->type == SSD1681_PANEL_TRICOLOR, ESP_ERR_NOT_SUPPORTED, TAG,
+                            "the RED plane is TRICOLOR-only");
+    }
+    if (plane == SSD1681_BITMAP_PLANE_REF) {
+        ESP_RETURN_ON_FALSE(p->type == SSD1681_PANEL_MONO, ESP_ERR_NOT_SUPPORTED, TAG,
+                            "TRICOLOR has no PARTIAL reference; write the RED plane instead");
+    }
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    p->bitmap_plane = plane;
+    xSemaphoreGiveRecursive(p->lock);
+    return ESP_OK;
+}
+
+static esp_err_t panel_ssd1681_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start,
+                                           int x_end, int y_end, const void *color_data)
+{
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    ESP_RETURN_ON_FALSE(color_data, ESP_ERR_INVALID_ARG, TAG, "null bitmap");
+    esp_err_t ret = ESP_OK;
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->busy || p->sleeping) {
+        ESP_LOGE(TAG, "panel busy or asleep");
+        ret = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+    if (x_start < 0 || y_start < 0 || x_end > SSD1681_WIDTH || y_end > SSD1681_HEIGHT
+            || x_start >= x_end || y_start >= y_end) {
+        ESP_LOGE(TAG, "invalid area");
+        ret = ESP_ERR_INVALID_ARG;
+        goto out;
+    }
+    const uint8_t *src = color_data;
+    const int w = x_end - x_start;
+    const int h = y_end - y_start;
+
+    if (p->bitmap_plane == SSD1681_BITMAP_PLANE_REF) {
+        /* MONO escape hatch: assert "the glass shows exactly this frame".
+         * Pure mechanism - the driver stores nothing and merges nothing;
+         * the whole plane must be declared, because ref_valid is a plane-
+         * wide promise. The buffer is written to RAM 0x26 as-is and must
+         * therefore be DMA-capable (same contract as esp_lcd SPI panels). */
+        if (x_start != 0 || y_start != 0 || x_end != SSD1681_WIDTH || y_end != SSD1681_HEIGHT) {
+            ESP_LOGE(TAG, "the REF plane only accepts the full frame (reference validity is all-or-nothing)");
+            ret = ESP_ERR_INVALID_ARG;
+            goto out;
+        }
+        ESP_GOTO_ON_ERROR(esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_DATA_ENTRY_MODE,
+        (uint8_t[]) {
+            SSD1681_PARAM_DATA_ENTRY_MODE_Y_X
+        }, 1), out, TAG, "data entry");
+        ESP_GOTO_ON_ERROR(ssd1681_set_window(p, 0, 0, SSD1681_WIDTH - 1, SSD1681_HEIGHT - 1),
+                          out, TAG, "set RAM window");
+        ESP_GOTO_ON_ERROR(ssd1681_write_plane(p, SSD1681_CMD_WRITE_RED_RAM, src,
+                                              SSD1681_FRAME_BYTES),
+                          out, TAG, "write reference plane");
+        p->ref_valid = true;
+        goto out;
+    }
+
+    if (p->ping_pong && !p->ref_valid) {
+        /* Re-sync the PARTIAL reference plane (RAM 0x26) before the merge:
+         * at this point bw_ram still holds the previous frame, which is
+         * what the glass shows. Display Mode 1 (FULL) refreshes do not
+         * update the ping-pong reference (datasheet: "the RAM Ping-Pong
+         * function is not supported for Display Mode 1"), and neither do
+         * init/reset, so after those this runs once; consecutive PARTIAL
+         * refreshes are then maintained by the controller itself. */
+        ESP_GOTO_ON_ERROR(esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_DATA_ENTRY_MODE,
+        (uint8_t[]) {
+            SSD1681_PARAM_DATA_ENTRY_MODE_Y_X
+        }, 1), out, TAG, "data entry");
+        ESP_GOTO_ON_ERROR(ssd1681_set_window(p, 0, 0, SSD1681_WIDTH - 1, SSD1681_HEIGHT - 1),
+                          out, TAG, "set RAM window");
+        ESP_GOTO_ON_ERROR(ssd1681_write_plane(p, SSD1681_CMD_WRITE_RED_RAM, p->bw_ram,
+                                              SSD1681_FRAME_BYTES),
+                          out, TAG, "re-sync reference plane");
+        p->ref_valid = true;
+    }
+
+    /* Merge the buffer into the selected plane's shadow. REF was handled
+     * above without touching any shadow; on MONO the selection here is
+     * always BW (set_bitmap_plane() rejects RED). */
+    uint8_t *dst = p->bw_ram;
+    if (p->bitmap_plane == SSD1681_BITMAP_PLANE_RED) {
+        dst = p->second_ram;
+    }
+
+    /* Native format: 1 bit per pixel, rows top to bottom, MSB =
+     * leftmost; BW plane bit 1 = white, RED plane bit 1 = red. */
+    if ((w & 7) == 0 && (x_start & 7) == 0) {
+        size_t src_stride = w >> 3;
+        const uint8_t *s = src;
+        if (src_stride == SSD1681_ROW_BYTES && x_start == 0) {
+            /* Full-width aligned frame: the buffer layout IS the plane. */
+            memcpy(&dst[(size_t)y_start * SSD1681_ROW_BYTES], src,
+                   SSD1681_ROW_BYTES * (size_t)h);
+        } else {
+            for (int y = y_start; y < y_end; y++, s += src_stride) {
+                memcpy(native_addr(dst, x_start, y), s, src_stride);
+            }
+        }
+    } else {
+        for (int y = y_start; y < y_end; y++) {
+            for (int x = x_start; x < x_end; x++) {
+                int sx = x - x_start;
+                int sy = y - y_start;
+                uint8_t bit = (src[sy * ((w + 7) / 8) + (sx >> 3)] >> (7 - (sx & 7))) & 1;
+                native_set(dst, x, y, bit != 0);
+            }
+        }
+    }
+
+    ESP_GOTO_ON_ERROR(ssd1681_upload_planes(p), out, TAG, "upload planes");
+out:
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
+}
+
+static esp_err_t panel_ssd1681_invert_color(esp_lcd_panel_t *panel, bool invert)
+{
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    esp_err_t ret = ESP_OK;
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->busy || p->sleeping) {
+        /* The controller drops register writes while a waveform runs and
+         * the interface is dead in deep sleep: applying the change would
+         * desync the shadow from the real 0x21. Call it again once the
+         * refresh finished; 0x21 only takes effect on the next sequence
+         * anyway. */
+        ESP_LOGE(TAG, "cannot change inversion while %s", p->sleeping ? "asleep" : "refreshing");
+        ret = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+    const ssd1681_update_ctrl1_reg_t opt = invert
+    ? (ssd1681_update_ctrl1_reg_t) {
+        .red = SSD1681_RAM_CONTENT_INVERSE, .bw = SSD1681_RAM_CONTENT_INVERSE
+    }
+: (ssd1681_update_ctrl1_reg_t) {
+        .red = SSD1681_RAM_CONTENT_NORMAL, .bw = SSD1681_RAM_CONTENT_NORMAL
+    };
+    ret = esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_DISP_UPDATE_CTRL1, &opt.val, 1);
+    if (ret == ESP_OK && invert != p->inverted) {
+        p->inverted = invert;
+        p->needs_full = true;
+    }
+out:
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
+}
+
+static esp_err_t panel_ssd1681_mirror(esp_lcd_panel_t *panel, bool mirror_x, bool mirror_y)
+{
+    /* X mirroring cannot be done by the controller: a RAM byte is a fixed
+     * horizontal group of 8 pixels, so at best whole bytes could be
+     * reversed (data entry X decrement) while the pixels inside each byte
+     * stayed in place. Rotate in the rendering library instead. */
+    ESP_RETURN_ON_FALSE(!mirror_x, ESP_ERR_NOT_SUPPORTED, TAG,
+                        "X mirroring is not supported by the controller; rotate in the rendering library instead");
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    esp_err_t ret = ESP_OK;
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (p->busy || p->sleeping) {
+        ESP_LOGE(TAG, "panel busy or asleep");
+        ret = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+    p->mirror_y = mirror_y;
+    /* Takes effect at the next refresh. The mode-2 comparison happens in
+     * RAM space, so the ping-pong reference stays consistent. */
+    ret = ssd1681_write_driver_output(p);
+out:
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
+}
+
+static esp_err_t panel_ssd1681_swap_xy(esp_lcd_panel_t *panel, bool swap_axes)
+{
+    ESP_RETURN_ON_FALSE(!swap_axes, ESP_ERR_NOT_SUPPORTED, TAG,
+                        "hardware axis swap is not supported; rotate in LVGL instead");
+    return ESP_OK;
+}
+
+static esp_err_t panel_ssd1681_set_gap(esp_lcd_panel_t *panel, int x_gap, int y_gap)
+{
+    ESP_RETURN_ON_FALSE(x_gap == 0 && y_gap == 0, ESP_ERR_NOT_SUPPORTED, TAG, "gaps are not supported");
+    return ESP_OK;
+}
+
+static esp_err_t panel_ssd1681_disp_on_off(esp_lcd_panel_t *panel, bool on_off)
+{
+    ssd1681_panel_t *p = __containerof(panel, ssd1681_panel_t, base);
+    esp_err_t ret = ESP_OK;
+    xSemaphoreTakeRecursive(p->lock, portMAX_DELAY);
+    if (on_off) {
+        if (p->sleeping) {
+            /* Datasheet: deep sleep can only be exited with a hardware reset. */
+            if (p->reset_gpio_num < 0) {
+                ESP_LOGE(TAG, "waking from deep sleep requires a reset GPIO");
+                ret = ESP_ERR_NOT_SUPPORTED;
+                goto out;
+            }
+            ESP_GOTO_ON_ERROR(panel_ssd1681_reset(panel), out, TAG, "wake reset");
+            ESP_GOTO_ON_ERROR(panel_ssd1681_init(panel), out, TAG, "re-init");
+        }
+        /* Awake: the OTP waveform is loaded by every FULL refresh (0xF7). */
+    } else {
+        if (p->busy) {
+            ESP_LOGE(TAG, "cannot sleep while refreshing");
+            ret = ESP_ERR_INVALID_STATE;
+            goto out;
+        }
+        /* Deep Sleep Mode 1 keeps RAM, turns the DC/DC off (~1 uA) and drives
+         * BUSY high. Waking requires a hardware reset followed by init();
+         * callers must re-send their frame afterwards. */
+        p->sleeping = true;
+        p->analog_on = false;
+        ret = esp_lcd_panel_io_tx_param(p->io, SSD1681_CMD_SLEEP,
+        (uint8_t[]) {
+            SSD1681_PARAM_SLEEP_MODE_1
+        }, 1);
+    }
+out:
+    xSemaphoreGiveRecursive(p->lock);
+    return ret;
 }
