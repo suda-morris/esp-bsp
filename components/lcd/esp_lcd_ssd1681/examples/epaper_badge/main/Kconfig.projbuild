@@ -1,0 +1,59 @@
+menu "Example Configurations"
+
+    choice EXAMPLE_EPD_PANEL_TYPE
+        bool "E-paper panel type"
+        default EXAMPLE_EPD_PANEL_MONO
+        help
+            Black/white panels update in 0.6 s (partial refresh with the
+            vendor waveform) or 4-5 s (full refresh).
+
+            Black/red/white panels have no reference plane for partial
+            refresh: every update is a full, flashy refresh that takes
+            ~20 s (red pigment is slow). Frames are rendered as RGB565
+            and classified into black/red/white.
+
+        config EXAMPLE_EPD_PANEL_MONO
+            bool "Black/white (LVGL I1, full + partial refresh)"
+        config EXAMPLE_EPD_PANEL_TRICOLOR
+            bool "Black/red/white (LVGL RGB565, full refresh only)"
+    endchoice
+
+    config EXAMPLE_EPD_CUSTOM_PARTIAL_LUT
+        bool "Drive partial refresh with the vendor waveform table"
+        depends on EXAMPLE_EPD_PANEL_MONO
+        default y
+        help
+            Partial refresh uses the Waveshare vendor waveform table
+            (lut_waveshare_154.h) through display sequence 0xCF instead of
+            the panel's own OTP Mode-2 waveform (0xFC). The table is an
+            example asset: replace it with the 159-byte LUT for your own
+            panel; the driver accepts any user-supplied table through the
+            partial_lut config field.
+
+            On some Waveshare 1.54" V2 batches the vendor
+            table refreshes in ~0.6 s versus ~5.0 s with the OTP mode-2
+            waveform -- an 8x speedup.
+
+            Costs: the table is not temperature compensated (0xCF never
+            reloads the temperature), tuned for one room-temperature
+            point, and its minimal pulses accumulate ghosting, so keep a
+            small partial-refresh budget (the example forces a FULL refresh
+            after 6 partial ones). Note that the OTP mode-2 waveform of some
+            batches behaves like a full refresh:
+            ~5 s and full-screen flashing even with zero content change. On
+            such panels this table is the only way to get an actual fast
+            refresh. Disable this option to measure your panel's OTP path.
+
+    config EXAMPLE_EPD_CUSTOM_FULL_LUT
+        bool "Drive full refresh with the vendor waveform table"
+        depends on EXAMPLE_EPD_PANEL_MONO
+        default n
+        help
+            Full refresh uses the Waveshare vendor full-refresh waveform
+            (lut_waveshare_154.h) through display sequence 0xC7 instead of
+            the panel's own OTP Mode-1 waveform (0xF7). Not recommended:
+            the vendor table is not temperature compensated, while the OTP
+            waveform is. Mostly useful to compare waveform quality on a
+            given panel batch.
+
+endmenu
